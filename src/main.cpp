@@ -281,32 +281,64 @@ void connectMQTT() {
 // ============================================================
 
 bool readEcowitt(WeatherData &data) {
-   WiFiClient httpClient;
-   HTTPClient http;
-
-   String url = String("http://") + ECOWITT_HOST + ":" + ECOWITT_PORT + "/get_livedata_info?";
+   const String url = String("http://") + ECOWITT_HOST + ":" + ECOWITT_PORT + "/get_livedata_info?";
 
    Serial.print("GET ");
    Serial.println(url);
 
-   if (!http.begin(httpClient, url)) {
-      Serial.println("Falha ao iniciar HTTP.");
-      return false;
+   // O servidor HTTP do GW3000 recusa conexões ocasionalmente (HTTP erro -1).
+   // Tenta algumas vezes no mesmo ciclo para não perder a coleta inteira.
+   String payload;
+   bool fetched = false;
+
+   for (uint8_t attempt = 1; attempt <= ECOWITT_HTTP_ATTEMPTS && !fetched; ++attempt) {
+      WiFiClient httpClient;
+      HTTPClient http;
+      http.setTimeout(ECOWITT_HTTP_TIMEOUT_MS);
+
+      const bool began = http.begin(httpClient, url);
+      int httpCode = 0;
+
+      if (began) {
+         httpCode = http.GET();
+         if (httpCode == HTTP_CODE_OK)
+            payload = http.getString();
+         http.end();
+      }
+
+      if (httpCode == HTTP_CODE_OK) {
+         fetched = true;
+         break;
+      }
+
+      Serial.print("Leitura GW3000 falhou (");
+      if (!began) {
+         Serial.print("falha ao iniciar HTTP");
+      } else {
+         Serial.print("HTTP erro ");
+         Serial.print(httpCode);
+         if (httpCode < 0) {
+            Serial.print(" = ");
+            Serial.print(http.errorToString(httpCode));
+         }
+      }
+      Serial.print("); tentativa ");
+      Serial.print(attempt);
+      Serial.print("/");
+      Serial.print(ECOWITT_HTTP_ATTEMPTS);
+      Serial.print("; alvo ");
+      Serial.print(ECOWITT_HOST);
+      Serial.print(":");
+      Serial.print(ECOWITT_PORT);
+      Serial.print("; IP local ");
+      Serial.println(WiFi.localIP().toString());
+
+      if (attempt < ECOWITT_HTTP_ATTEMPTS)
+         delay(ECOWITT_HTTP_RETRY_DELAY_MS);
    }
 
-   int httpCode = http.GET();
-
-   if (httpCode != HTTP_CODE_OK) {
-      Serial.print("HTTP erro: ");
-      Serial.println(httpCode);
-
-      http.end();
+   if (!fetched)
       return false;
-   }
-
-   String payload = http.getString();
-
-   http.end();
 
    Serial.print("JSON recebido: ");
    Serial.println(payload);
@@ -1639,6 +1671,10 @@ void setup() {
    // --------------------------------------------------------
 
    connectWiFi();
+
+   // O modem-sleep do ESP8266 causa recusas/timeouts intermitentes em conexões
+   // HTTP locais; desativado porque o dispositivo é alimentado pela rede.
+   WiFi.setSleepMode(WIFI_NONE_SLEEP);
 
    configTime(UTC_OFFSET_SECONDS, 0, NTP_SERVER_1, NTP_SERVER_2, NTP_SERVER_3);
    Serial.println("Sincronização NTP iniciada.");

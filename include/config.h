@@ -9,6 +9,14 @@
 #define ECOWITT_HOST    "192.168.71.50"
 #define ECOWITT_PORT    80
 
+// Tolerância a falhas transitórias do servidor HTTP do GW3000 (visto em campo:
+// "HTTP erro -1" = HTTPC_ERROR_CONNECTION_FAILED em ciclos isolados).
+// O pior caso (ATTEMPTS x TIMEOUT + esperas ~ 12,6 s) fica abaixo do keepalive
+// de 15 s do MQTT, para não derrubar a conexão com o ThingsBoard.
+#define ECOWITT_HTTP_ATTEMPTS       3
+#define ECOWITT_HTTP_RETRY_DELAY_MS 300
+#define ECOWITT_HTTP_TIMEOUT_MS     4000
+
 // ---------- ThingsBoard ----------
 #define TB_HOST         "mqtt.datalog.top"
 #define TB_PORT         8883
@@ -57,12 +65,15 @@
 //   bit 20 wh40h_battery_voltage  rain[] item 0x13 .voltage
 //   bit 21 ws90_battery_voltage   piezoRain[] item 0x13 .voltage
 //
-// Habilite um bit somente após confirmar, numa resposta real de
-// /get_livedata_info, que o campo correspondente está presente quando o sensor
-// funciona. Campos de sensores/recursos que podem legitimamente faltar na
-// instalação (wh25 interno, radiação solar, tensões de bateria) permanecem
-// desabilitados até confirmação, para não gerar alarmes permanentes.
-#define SENSOR_MONITOR_MASK 0x0FF0EDUL
+// Habilitado com base numa resposta real de /get_livedata_info (GW3000 em
+// 192.168.71.50), que trouxe TODOS os 22 campos:
+//   common_list: 0x02, 0x07, "3", 0x03, 0x0B, 0x0C, 0x15, 0x0A, 0x6D
+//   wh25:        intemp, inhumi, rel
+//   rain[]:      0x0D, 0x0E, 0x7D, 0x10, 0x11, 0x12, 0x13 (voltage 1.6), 0x14
+//   piezoRain[]: 0x13 (voltage 3.28)
+// Se algum sensor for removido da instalação, desligue o bit correspondente
+// para não gerar alarme permanente.
+#define SENSOR_MONITOR_MASK 0x3FFFFFUL
 
 // Número de coletas consecutivas inválidas para declarar falha (5 ~ 5 min).
 // Deve ser <= 255.
