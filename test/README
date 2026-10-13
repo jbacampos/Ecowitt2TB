@@ -37,3 +37,23 @@ the serial confirmation, the same phase remains pending and can be physically
 rebooted again after checking the serial output. The default `esp8266`
 environment does not enable this test mode. No upload is performed by the build
 command above.
+
+## Pure native tests (no hardware)
+
+`telemetry_record_native.cpp` and `telemetry_diff_native.cpp` are standalone
+host programs (each defines `main()`); they are not driven by `pio test`.
+Compile and run them with any C++11 host compiler, for example:
+
+```sh
+g++ -std=c++11 -Iinclude test/telemetry_record_native.cpp -o telemetry_record_native
+./telemetry_record_native
+g++ -std=c++11 -Iinclude test/telemetry_diff_native.cpp -o telemetry_diff_native
+./telemetry_diff_native
+```
+
+`telemetry_diff_native.cpp` covers the pure logic in `include/telemetry_diff.h`:
+numeric parsing (valid zero, unit suffixes, empty/non-numeric/malformed text,
+NaN/Infinity), incremental field comparison (including circular wind direction
+equivalence and NaN transitions) and the per-sensor fault state machine
+(threshold of 5, monitored mask, recovery).
+

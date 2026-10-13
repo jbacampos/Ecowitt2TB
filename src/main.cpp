@@ -12,6 +12,7 @@
 #include <PubSubClient.h>
 
 #include "config.h"
+#include "telemetry_diff.h"
 #include "telemetry_record.h"
 
 // Opt-in LittleFS integration test. Build with -DECOWITT_QUEUE_FS_TEST=1,
@@ -19,6 +20,14 @@
 #ifndef ECOWITT_QUEUE_FS_TEST
 #define ECOWITT_QUEUE_FS_TEST 0
 #endif
+
+// Garante que as máscaras de configuração caibam nos 22 campos meteorológicos.
+static_assert((SENSOR_MONITOR_MASK & ~((1UL << telemetry_diff::FIELD_COUNT) - 1)) == 0,
+              "SENSOR_MONITOR_MASK excede os 22 campos meteorológicos");
+static_assert((LAST_ALIVE_CORE_MASK & ~((1UL << telemetry_diff::FIELD_COUNT) - 1)) == 0,
+              "LAST_ALIVE_CORE_MASK excede os 22 campos meteorológicos");
+static_assert(SENSOR_FAULT_CONSECUTIVE_COLLECTIONS >= 1 && SENSOR_FAULT_CONSECUTIVE_COLLECTIONS <= 255,
+              "SENSOR_FAULT_CONSECUTIVE_COLLECTIONS deve estar entre 1 e 255");
 
 // ============================================================
 // Estrutura dos dados meteorológicos
@@ -66,6 +75,7 @@ PubSubClient mqtt(secureClient);
 
 const char *PENDING_TELEMETRY_FILE = "/pending-telemetry.jsonl";
 bool publishPayload(const String &payload, uint64_t collectedAt);
+void updatePublishedStateFromJson(JsonVariantConst values);
 
 namespace {
 const uint32_t SEGMENT_MAGIC = 0x53435154UL;
@@ -106,30 +116,51 @@ uint32_t reservedSegmentLimit = 1;
 uint32_t reservedRecordLimit = 1;
 uint32_t sequenceMetaGeneration = 0;
 int sequenceMetaSlot = -1;
+
+// Nomes dos 22 campos na mesma ordem de weatherValues()/valuesWeather().
+const char *const FIELD_KEYS[telemetry_diff::FIELD_COUNT] = {
+   "temperature_out", "feels_like_out", "humidity_out", "dew_point_out", "pressure_relative",
+   "wind_speed",      "wind_gust",      "wind_direction", "wind_direction_10min", "solar_radiation",
+   "temperature_in",  "humidity_in",    "rain_rate",    "rain_event",    "rain_hour",
+   "rain_day",        "rain_week",      "rain_month",   "rain_year",     "rain_total",
+   "wh40h_battery_voltage", "ws90_battery_voltage"
+};
+
+// Referência em RAM dos últimos valores meteorológicos publicados. Não é
+// persistida: após o boot ela é reconstruída com uma publicação completa.
+telemetry_queue::Values publishedState;
+bool haveBaseline = false;
+
+// Diagnóstico de falhas por sensor (contadores em RAM, não persistidos).
+uint8_t sensorConsecutiveInvalid[telemetry_diff::FIELD_COUNT] = {};
+bool sensorFault[telemetry_diff::FIELD_COUNT] = {};
+uint32_t sensorFaults = 0;
+bool sensorFaultsDirty = true;
 } // namespace
 
 // ============================================================
 // Utilitário
 // ============================================================
 
+// Converte um valor JSON do GW3000 em float. Texto é interpretado por
+// telemetry_diff::parseNumeric(), que rejeita vazio/não numérico/malformado
+// (retornando NAN) em vez de aceitar 0.0 silenciosamente.
+float jsonNumberOrText(JsonVariantConst value) {
+   if (value.is<const char *>())
+      return telemetry_diff::parseNumeric(value.as<const char *>());
+
+   if (value.is<float>() || value.is<double>() || value.is<int>())
+      return telemetry_diff::finiteFloat(value.as<double>());
+
+   return NAN;
+}
+
 float getValue(JsonArray array, const char *id) {
    for (JsonObject item : array) {
       const char *itemId = item["id"];
 
-      if (itemId && strcmp(itemId, id) == 0) {
-         const char *value = item["val"];
-
-         if (value) {
-            String s = value;
-
-            // Remove unidade, se existir
-            int space = s.indexOf(' ');
-            if (space >= 0)
-               s = s.substring(0, space);
-
-            return s.toFloat();
-         }
-      }
+      if (itemId && strcmp(itemId, id) == 0)
+         return jsonNumberOrText(item["val"]);
    }
 
    return NAN;
@@ -144,15 +175,9 @@ float getArrayVoltage(JsonArray array) {
       const char *id = item["id"];
       if (!id || strcmp(id, "0x13") != 0)
          continue;
-      if (!item.containsKey("voltage") || item["voltage"].isNull())
+      if (item["voltage"].isNull())
          return NAN;
-      if (item["voltage"].is<float>() || item["voltage"].is<double>() || item["voltage"].is<int>()) {
-         return item["voltage"].as<float>();
-      }
-      const char *strVal = item["voltage"];
-      if (strVal && strVal[0] != '\0')
-         return String(strVal).toFloat();
-      return NAN;
+      return jsonNumberOrText(item["voltage"]);
    }
    return NAN;
 }
@@ -339,11 +364,11 @@ bool readEcowitt(WeatherData &data) {
    if (!wh25.isNull() && wh25.size() > 0) {
       JsonObject indoor = wh25[0];
 
-      data.temperature_in = String((const char *)indoor["intemp"]).toFloat();
+      data.temperature_in = jsonNumberOrText(indoor["intemp"]);
 
-      data.humidity_in = String((const char *)indoor["inhumi"]).toFloat();
+      data.humidity_in = jsonNumberOrText(indoor["inhumi"]);
 
-      data.pressure_relative = String((const char *)indoor["rel"]).toFloat();
+      data.pressure_relative = jsonNumberOrText(indoor["rel"]);
    } else {
       data.temperature_in = NAN;
       data.humidity_in = NAN;
@@ -474,6 +499,35 @@ void makeTelemetryPayload(const WeatherData &d, uint64_t collectedAt, String &pa
 
    values["wh40h_battery_voltage"] = d.wh40h_battery_voltage;
    values["ws90_battery_voltage"] = d.ws90_battery_voltage;
+
+   payload = "";
+   serializeJson(doc, payload);
+}
+
+// Monta o payload incremental. `fieldMask` seleciona os campos meteorológicos
+// a incluir (bit i = campo i). Campo incluído mas inválido vira JSON `null`
+// para invalidar no ThingsBoard o valor publicado anteriormente.
+void buildIncrementalPayload(const telemetry_queue::Values &values, uint64_t collectedAt, uint32_t fieldMask, bool includeLastAlive,
+                             bool includeSensorFaults, String &payload) {
+   JsonDocument doc;
+   JsonObject out = doc["values"].to<JsonObject>();
+   doc["ts"] = collectedAt;
+
+   for (uint8_t i = 0; i < telemetry_diff::FIELD_COUNT; ++i) {
+      if ((fieldMask & (1UL << i)) == 0)
+         continue;
+
+      if (telemetry_diff::isValidField(values.value[i]))
+         out[FIELD_KEYS[i]] = values.value[i];
+      else
+         out[FIELD_KEYS[i]] = nullptr;
+   }
+
+   if (includeLastAlive)
+      out["last_alive"] = collectedAt;
+
+   if (includeSensorFaults)
+      out["sensor_faults"] = sensorFaults;
 
    payload = "";
    serializeJson(doc, payload);
@@ -1310,6 +1364,9 @@ bool processLegacyBatch(size_t &budget) {
          reachedEnd = false;
          break;
       }
+      // Registro legado publicado; a referência passa a refletir seus valores
+      // para que o replay binário seguinte compare com o estado correto.
+      updatePublishedStateFromJson(doc["values"]);
       legacyPosition = recordEnd;
       --budget;
    }
@@ -1362,11 +1419,17 @@ void publishPendingTelemetry() {
          Serial.println("Falha de integridade durante replay; segmento preservado.");
          return;
       }
-      WeatherData data = valuesWeather(values, timestamp);
-      String payload;
-      makeTelemetryPayload(data, timestamp, payload);
-      if (!publishPayload(payload, timestamp))
-         return;
+      // Publica apenas as diferenças em relação ao último estado publicado. O
+      // last_alive e o sensor_faults nunca entram na reprodução histórica.
+      const uint32_t changed = telemetry_diff::changedFieldMask(values.value, publishedState.value, haveBaseline);
+      if (changed != 0) {
+         String payload;
+         buildIncrementalPayload(values, timestamp, changed, false, false, payload);
+         if (!publishPayload(payload, timestamp))
+            return;
+         publishedState = values;
+         haveBaseline = true;
+      }
       ++replayRecord;
       --budget;
    }
@@ -1404,6 +1467,55 @@ bool publishPayload(const String &payload, uint64_t collectedAt) {
    return result;
 }
 
+// Atualiza a referência a partir de um objeto "values" já publicado (usado no
+// JSONL legado). Chaves ausentes passam a valer NAN.
+void updatePublishedStateFromJson(JsonVariantConst values) {
+   for (uint8_t i = 0; i < telemetry_diff::FIELD_COUNT; ++i) {
+      JsonVariantConst field = values[FIELD_KEYS[i]];
+      if (field.is<const char *>())
+         publishedState.value[i] = telemetry_diff::parseNumeric(field.as<const char *>());
+      else if (field.is<float>() || field.is<double>() || field.is<int>())
+         publishedState.value[i] = telemetry_diff::finiteFloat(field.as<double>());
+      else
+         publishedState.value[i] = NAN;
+   }
+   haveBaseline = true;
+}
+
+// Publica os indicadores de estado atual (last_alive e, se pendente,
+// sensor_faults). Nunca é enfileirado nem reproduzido a partir do histórico.
+bool publishStateTelemetry(uint64_t collectedAt) {
+   JsonDocument doc;
+   JsonObject out = doc["values"].to<JsonObject>();
+   doc["ts"] = collectedAt;
+   out["last_alive"] = collectedAt;
+   if (sensorFaultsDirty)
+      out["sensor_faults"] = sensorFaults;
+
+   String payload;
+   serializeJson(doc, payload);
+
+   if (!publishPayload(payload, collectedAt))
+      return false;
+
+   if (sensorFaultsDirty)
+      sensorFaultsDirty = false;
+   return true;
+}
+
+// Atualiza os contadores de falha com a amostra coletada. Só deve ser chamado
+// quando a resposta do GW3000 trouxe dados para análise (coleta válida).
+void refreshSensorFaults(const telemetry_queue::Values &values) {
+   const uint32_t mask = telemetry_diff::updateSensorFaults(sensorConsecutiveInvalid, sensorFault, values.value,
+                                                            SENSOR_MONITOR_MASK, SENSOR_FAULT_CONSECUTIVE_COLLECTIONS);
+   if (mask != sensorFaults) {
+      sensorFaults = mask;
+      sensorFaultsDirty = true;
+      Serial.print("sensor_faults = ");
+      Serial.println(sensorFaults);
+   }
+}
+
 bool savePendingPayload(const String &payload) {
    JsonDocument doc;
    if (deserializeJson(doc, payload) || !doc["ts"].is<uint64_t>() || !doc["values"].is<JsonObject>()) {
@@ -1412,34 +1524,15 @@ bool savePendingPayload(const String &payload) {
    }
    WeatherData data{};
    JsonObject values = doc["values"].as<JsonObject>();
-   const char *keys[22] = { "temperature_out",
-                            "feels_like_out",
-                            "humidity_out",
-                            "dew_point_out",
-                            "pressure_relative",
-                            "wind_speed",
-                            "wind_gust",
-                            "wind_direction",
-                            "wind_direction_10min",
-                            "solar_radiation",
-                            "temperature_in",
-                            "humidity_in",
-                            "rain_rate",
-                            "rain_event",
-                            "rain_hour",
-                            "rain_day",
-                            "rain_week",
-                            "rain_month",
-                            "rain_year",
-                            "rain_total",
-                            "wh40h_battery_voltage",
-                            "ws90_battery_voltage" };
-   float decoded[22];
-   for (uint8_t i = 0; i < 22; ++i) {
-      if (!values.containsKey(keys[i]))
+   float decoded[telemetry_diff::FIELD_COUNT];
+   for (uint8_t i = 0; i < telemetry_diff::FIELD_COUNT; ++i) {
+      JsonVariantConst field = values[FIELD_KEYS[i]];
+      // Ausente ou invalidado: campo inexistente e JSON null são ambos nulos
+      // (ArduinoJson serializa NaN como null).
+      if (field.isNull())
          decoded[i] = NAN;
-      else if (values[keys[i]].is<float>() || values[keys[i]].is<double>())
-         decoded[i] = values[keys[i]].as<float>();
+      else if (field.is<float>() || field.is<double>() || field.is<int>())
+         decoded[i] = telemetry_diff::finiteFloat(field.as<double>());
       else
          return false;
    }
@@ -1452,22 +1545,41 @@ bool savePendingPayload(const String &payload) {
    return saved;
 }
 
-bool publishWeather(const WeatherData &d) {
+bool publishWeather(const WeatherData &d, const telemetry_queue::Values &current) {
    if (d.collectedAt == 0) {
       Serial.println("Sem timestamp do GW3000 ou NTP; telemetria não será enviada.");
       return false;
    }
 
-   String payload;
-   makeTelemetryPayload(d, d.collectedAt, payload);
+   const uint32_t changed = telemetry_diff::changedFieldMask(current.value, publishedState.value, haveBaseline);
 
-   if (LittleFS.exists(PENDING_TELEMETRY_FILE) || !segments.empty())
+   // Com histórico pendente a amostra completa é enfileirada para preservar a
+   // ordem; apenas os indicadores de estado atual são publicados agora.
+   if (LittleFS.exists(PENDING_TELEMETRY_FILE) || !segments.empty()) {
+      publishStateTelemetry(d.collectedAt);
+      String payload;
+      makeTelemetryPayload(d, d.collectedAt, payload);
       return savePendingPayload(payload);
+   }
 
-   if (publishPayload(payload, d.collectedAt))
+   // Sem alterações meteorológicas: publica apenas o estado atual.
+   if (changed == 0)
+      return publishStateTelemetry(d.collectedAt);
+
+   String payload;
+   buildIncrementalPayload(current, d.collectedAt, changed, true, sensorFaultsDirty, payload);
+   if (publishPayload(payload, d.collectedAt)) {
+      publishedState = current;
+      haveBaseline = true;
+      if (sensorFaultsDirty)
+         sensorFaultsDirty = false;
       return true;
+   }
 
-   return savePendingPayload(payload);
+   // Falha de publicação: preserva a amostra completa na fila offline.
+   String pending;
+   makeTelemetryPayload(d, d.collectedAt, pending);
+   return savePendingPayload(pending);
 }
 
 // ============================================================
@@ -1482,6 +1594,12 @@ void setup() {
    Serial.println("================================");
    Serial.println("        Ecowitt2TB V2");
    Serial.println("================================");
+
+   // Estado de publicação incremental e diagnóstico reconstruídos no boot.
+   haveBaseline = false;
+   telemetry_diff::resetSensorFaults(sensorConsecutiveInvalid, sensorFault);
+   sensorFaults = 0;
+   sensorFaultsDirty = true;
 
    LittleFSConfig fsConfig(false);
    LittleFS.setConfig(fsConfig);
@@ -1597,7 +1715,17 @@ void loop() {
       if (readEcowitt(data)) {
          printWeatherData(data);
 
-         publishWeather(data);
+         const telemetry_queue::Values current = weatherValues(data);
+         const bool validCollection = data.collectedAt != 0 && telemetry_diff::hasValidCore(current.value, LAST_ALIVE_CORE_MASK);
+
+         if (validCollection) {
+            refreshSensorFaults(current);
+            publishWeather(data, current);
+         } else {
+            // Falha HTTP/JSON ou coleta sem campos centrais: não atualiza o
+            // last_alive nem os contadores individuais de sensores.
+            Serial.println("Coleta sem dados válidos; last_alive não será atualizado.");
+         }
       } else {
          Serial.println("Falha na leitura do GW3000.");
       }
