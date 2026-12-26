@@ -12,6 +12,7 @@
 #include <PubSubClient.h>
 
 #include "config.h"
+#include "lightning.h"
 #include "telemetry_diff.h"
 #include "telemetry_record.h"
 
@@ -66,6 +67,12 @@ struct WeatherData {
    float ws90_battery_voltage;
 };
 
+// Observação do sensor de raios na coleta atual (módulo independente da
+// telemetria meteorológica: nunca entra no vetor de 22 campos).
+struct LightningData {
+   lightning::Observation observation;
+};
+
 // ============================================================
 // Objetos
 // ============================================================
@@ -75,6 +82,7 @@ PubSubClient mqtt(secureClient);
 
 const char *PENDING_TELEMETRY_FILE = "/pending-telemetry.jsonl";
 bool publishPayload(const String &payload, uint64_t collectedAt);
+void publishPendingLightning();
 void updatePublishedStateFromJson(JsonVariantConst values);
 
 namespace {
@@ -136,6 +144,98 @@ uint8_t sensorConsecutiveInvalid[telemetry_diff::FIELD_COUNT] = {};
 bool sensorFault[telemetry_diff::FIELD_COUNT] = {};
 uint32_t sensorFaults = 0;
 bool sensorFaultsDirty = true;
+
+// ------------------------------------------------------------
+// Sensor de raios: armazenamento LittleFS do módulo independente
+// (formato documentado em LIGHTNING.md). Nunca toca nos segmentos
+// da fila meteorológica.
+// ------------------------------------------------------------
+
+class LightningLittleFsStorage : public lightning::Storage {
+public:
+   size_t readAll(uint8_t *out, size_t capacity) override {
+      File file = LittleFS.open(lightning::LOG_PATH, "r");
+      if (!file)
+         return 0;
+      const size_t want = capacity < file.size() ? capacity : file.size();
+      const size_t got = file.read(out, want) == static_cast<int>(want) ? want : 0;
+      const size_t total = file.size();
+      file.close();
+      // Arquivo maior que a capacidade: devolve um valor acima da
+      // capacidade para load() rejeitá-lo sem truncar/alimentar lixo.
+      return total > capacity ? capacity + 1 : got;
+   }
+
+   bool append(const uint8_t *data, size_t size) override {
+      File file = LittleFS.open(lightning::LOG_PATH, "a");
+      if (!file)
+         return false;
+      const size_t before = file.size();
+      const bool ok = file.write(data, size) == size;
+      file.flush();
+      file.close();
+      if (!ok)
+         return false;
+      File verify = LittleFS.open(lightning::LOG_PATH, "r");
+      const bool sizeOk = verify && verify.size() == before + size;
+      if (verify)
+         verify.close();
+      return sizeOk;
+   }
+
+   bool truncate(size_t size) override {
+      File file = LittleFS.open(lightning::LOG_PATH, "r+");
+      if (!file) {
+         if (size != 0)
+            return false;
+         File created = LittleFS.open(lightning::LOG_PATH, "w");
+         if (created)
+            created.close();
+         return true;
+      }
+      const bool ok = file.truncate(static_cast<uint32_t>(size));
+      file.flush();
+      file.close();
+      if (!ok)
+         return false;
+      File verify = LittleFS.open(lightning::LOG_PATH, "r");
+      const bool sizeOk = verify && verify.size() == size;
+      if (verify)
+         verify.close();
+      return sizeOk;
+   }
+
+   bool replace(const uint8_t *data, size_t size) override {
+      File file = LittleFS.open(lightning::TMP_PATH, "w");
+      if (!file)
+         return false;
+      const bool ok = file.write(data, size) == size;
+      file.flush();
+      file.close();
+      if (!ok)
+         return false;
+      File verify = LittleFS.open(lightning::TMP_PATH, "r");
+      const bool sizeOk = verify && verify.size() == size;
+      if (verify)
+         verify.close();
+      if (!sizeOk)
+         return false;
+      if (!LittleFS.rename(lightning::TMP_PATH, lightning::LOG_PATH)) {
+         Serial.println("Raios: falha no rename do log temporário; fila preservada.");
+         return false;
+      }
+      return true;
+   }
+};
+
+LightningLittleFsStorage lightningStorage;
+lightning::EventStore lightningStore(lightningStorage);
+bool lightningReady = false;
+// Referência em RAM do último estado de raios publicado (comparação
+// incremental). Reconstruída como fotografia inicial após o boot quando
+// ainda não há snapshot persistido utilizável.
+bool haveLightningBaseline = false;
+lightning::SnapshotRecord lightningPublishedState;
 } // namespace
 
 // ============================================================
@@ -280,7 +380,35 @@ void connectMQTT() {
 // Leitura do GW3000
 // ============================================================
 
-bool readEcowitt(WeatherData &data) {
+// Extrai lightning[0] do JSON do GW3000. Ausência/invalidez do objeto vira
+// observação não presente (nunca zero) e jamais invalida a coleta
+// meteorológica. O texto alternativo `timestamp` é ignorado: `date` é a
+// representação preservada verbatim (sem fuso conhecido -- ver LIGHTNING.md).
+bool extractLightning(JsonVariantConst root, LightningData &lightningData) {
+   lightningData.observation = lightning::Observation();
+
+   JsonArrayConst items = root["lightning"].as<JsonArrayConst>();
+   if (items.isNull() || items.size() == 0)
+      return false;
+
+   JsonObjectConst item = items[0].as<JsonObjectConst>();
+   if (item.isNull())
+      return false;
+
+   const char *distanceText = item["distance"].is<const char *>() ? item["distance"].as<const char *>() : nullptr;
+   const char *dateText = item["date"].is<const char *>() ? item["date"].as<const char *>() : nullptr;
+   const char *countText = item["count"].is<const char *>() ? item["count"].as<const char *>() : nullptr;
+   const char *batteryText = item["battery"].is<const char *>() ? item["battery"].as<const char *>() : nullptr;
+
+   lightningData.observation = lightning::makeObservation(
+       distanceText, dateText, countText, batteryText,
+       jsonNumberOrText(item["distance"]), jsonNumberOrText(item["count"]),
+       jsonNumberOrText(item["battery"]));
+
+   return lightningData.observation.present;
+}
+
+bool readEcowitt(WeatherData &data, LightningData &lightningData) {
    const String url = String("http://") + ECOWITT_HOST + ":" + ECOWITT_PORT + "/get_livedata_info?";
 
    Serial.print("GET ");
@@ -437,6 +565,11 @@ bool readEcowitt(WeatherData &data) {
    data.wh40h_battery_voltage = getArrayVoltage(rain);
    data.ws90_battery_voltage = getArrayVoltage(piezoRain);
 
+   // --------------------------------------------------------
+   // Sensor de raios (módulo independente; ausência não invalida a coleta)
+   // --------------------------------------------------------
+   extractLightning(doc.as<JsonVariantConst>(), lightningData);
+
    return true;
 }
 
@@ -492,6 +625,24 @@ void printWeatherData(const WeatherData &d) {
    Serial.printf("Bateria WS90        : %.2f V\n", d.ws90_battery_voltage);
 
    Serial.println("===========================");
+}
+
+void printLightningData(const LightningData &d) {
+   Serial.println("========== RAIOS ==========");
+   if (!d.observation.present) {
+      Serial.println("Sensor de raios: sem dados válidos nesta coleta.");
+      Serial.println("=============================");
+      return;
+   }
+   if (d.observation.hasDistance)
+      Serial.printf("Distancia           : %.2f km\n", d.observation.distanceKm);
+   if (d.observation.hasDate)
+      Serial.printf("Ultima descarga     : %s\n", d.observation.date);
+   if (d.observation.hasCount)
+      Serial.printf("Descargas hoje      : %lu\n", static_cast<unsigned long>(d.observation.count));
+   if (d.observation.hasBattery)
+      Serial.printf("Bateria (indicador) : %.1f\n", d.observation.battery);
+   Serial.println("=============================");
 }
 
 // ============================================================
@@ -1535,6 +1686,144 @@ bool publishStateTelemetry(uint64_t collectedAt) {
    return true;
 }
 
+// Monta o payload de estado atual do sensor de raios: apenas os campos do
+// `fieldMask` alterados. Não inclui last_alive/sensor_faults (comportamento
+// deles inalterado) nem entra na fila meteorológica.
+void makeLightningStatePayload(const lightning::Observation &obs, uint32_t fieldMask, uint64_t collectedAt,
+                               String &payload) {
+   JsonDocument doc;
+   JsonObject out = doc["values"].to<JsonObject>();
+   doc["ts"] = collectedAt;
+
+   if ((fieldMask & lightning::FIELD_DISTANCE) != 0 && obs.hasDistance)
+      out["lightning_distance_km"] = obs.distanceKm;
+   if ((fieldMask & lightning::FIELD_LAST_STRIKE) != 0 && obs.hasDate)
+      out["lightning_last_strike"] = obs.date;
+   if ((fieldMask & lightning::FIELD_COUNT) != 0 && obs.hasCount)
+      out["lightning_count_today"] = obs.count;
+   if ((fieldMask & lightning::FIELD_BATTERY) != 0 && obs.hasBattery)
+      out["lightning_battery"] = obs.battery;
+
+   payload = "";
+   serializeJson(doc, payload);
+}
+
+// Monta o payload de um evento histórico de descarga. O `ts` é o horário de
+// detecção pelo ESP (nunca derivado da data ISO sem fuso); o horário da
+// descarga vai verbatim em lightning_last_strike.
+void makeLightningEventPayload(const lightning::EventRecord &event, String &payload) {
+   JsonDocument doc;
+   JsonObject out = doc["values"].to<JsonObject>();
+   doc["ts"] = event.detectedAtMs != 0 ? event.detectedAtMs : currentTimestampMs();
+
+   out["lightning_last_strike"] = event.date;
+   if (event.hasDistance)
+      out["lightning_distance_km"] = event.distanceKm;
+   if (event.hasCount)
+      out["lightning_count_today"] = event.count;
+
+   payload = "";
+   serializeJson(doc, payload);
+}
+
+// Processa uma observação de raios da coleta atual:
+//   1. marca (claim) uma nova descarga, se a data mudou -- o evento fica
+//      persistido antes de qualquer tentativa de publicação;
+//   2. publica somente os campos alterados do estado atual; a referência
+//      em RAM só avança quando mqtt.publish() aceita, e o snapshot
+//      persistido só é avançado junto com o claim (durável);
+//   3. se o MQTT estiver indisponível, eventos pendentes são replayados
+//      depois da publicação do estado, em ordem cronológica, e removidos
+//      somente após publish() aceitar (ackPending).
+// Replay histórico e publicação do estado atual são fluxos separados:
+// o replay nunca ecoa estado antigo como se fosse atual.
+void processLightning(const LightningData &lightningData, uint64_t collectedAt) {
+   if (!lightningReady || !lightningData.observation.present)
+      return;
+
+   const lightning::Observation &obs = lightningData.observation;
+
+   // 1) Nova ocorrência (identidade = mudança de `date`).
+   if (obs.hasDate && lightningStore.isNewStrike(obs.date)) {
+      lightning::EventRecord event;
+      strncpy(event.date, obs.date, lightning::MAX_DATE_LEN - 1);
+      event.date[lightning::MAX_DATE_LEN - 1] = '\0';
+      event.hasDistance = obs.hasDistance;
+      event.distanceKm = obs.distanceKm;
+      event.hasCount = obs.hasCount;
+      event.count = obs.count;
+      event.detectedAtMs = collectedAt;
+
+      if (!lightningStore.claimStrike(event, collectedAt)) {
+         Serial.println("Raios: falha ao persistir evento de descarga; mantido pendente em RAM/log.");
+      } else {
+         Serial.print("Raios: nova descarga detectada em ");
+         Serial.println(event.date);
+      }
+   }
+
+   // 2) Publicação incremental do estado atual (somente campos alterados).
+   //    A referência em RAM só avança após publish() aceitar; o snapshot
+   //    persistido (incl. lastClaimedDate) só é avançado junto, de forma
+   //    durável, para que um reboot não re-publique nem re-registre o estado.
+   const uint32_t changed = lightning::changedFieldMask(obs, lightningPublishedState, haveLightningBaseline);
+   if (changed != 0) {
+      String payload;
+      makeLightningStatePayload(obs, changed, collectedAt, payload);
+      if (publishPayload(payload, collectedAt)) {
+         lightning::SnapshotRecord merged = lightningPublishedState;
+         lightning::mergeIntoSnapshot(obs, merged);
+         lightningPublishedState = merged;
+         haveLightningBaseline = true;
+         if (!lightningStore.commitSnapshot(merged, collectedAt)) {
+            // Publicado mas não persistido: após reboot a fotografia
+            // inicial republica o estado (sem duplicar eventos).
+            Serial.println("Raios: estado publicado; falha ao persistir snapshot (republicação inicial após reboot).");
+         }
+      } else {
+         Serial.println("Raios: publicação do estado falhou; payload será reconstruído na próxima coleta.");
+      }
+   }
+
+   // 3) Replay cronológico dos pendentes já existentes (o evento recém-
+   //    criado, se saiu no payload de estado acima, é reconhecido sem
+   //    republicação histórica; ver publishPendingLightning).
+   publishPendingLightning();
+}
+
+void publishPendingLightning() {
+   if (!lightningReady)
+      return;
+
+   while (lightningStore.pendingCount() > 0) {
+      const lightning::EventRecord event = lightningStore.pending(0);
+
+      // Flash guard: um evento cuja descarga já foi publicada como estado
+      // atual (lightning_last_strike == date da última observação aceita)
+      // não é republicado como histórico -- o mesmo payload com `ts` de
+      // detecção original. Isso só vale para a descarga mais nova.
+      const bool isCurrentStrike =
+          haveLightningBaseline && lightningPublishedState.hasDate &&
+          strcmp(lightningPublishedState.date, event.date) == 0;
+      if (isCurrentStrike) {
+         if (!lightningStore.ackPending(currentTimestampMs())) {
+            Serial.println("Raios: ACK do evento atual falhou; pendência mantida.");
+            return;
+         }
+         continue;
+      }
+
+      String payload;
+      makeLightningEventPayload(event, payload);
+      if (!publishPayload(payload, event.detectedAtMs))
+         return;
+      if (!lightningStore.ackPending(currentTimestampMs())) {
+         Serial.println("Raios: evento publicado mas ACK persistido falhou; replay pode repetir após reboot.");
+         return;
+      }
+   }
+}
+
 // Atualiza os contadores de falha com a amostra coletada. Só deve ser chamado
 // quando a resposta do GW3000 trouxe dados para análise (coleta válida).
 void refreshSensorFaults(const telemetry_queue::Values &values) {
@@ -1660,6 +1949,22 @@ void setup() {
    }
 #endif
 
+   // Recuperação do log do sensor de raios (independente da fila
+   // meteorológica). No modo de teste de FS da fila, o log de raios não é
+   // tocado: esse firmware retorna antes do loop normal.
+   lightningReady = false;
+   haveLightningBaseline = false;
+   if (LittleFS.begin() == false) {
+      Serial.println("Raios: LittleFS indisponível; módulo desativado neste boot.");
+   } else if (lightningStore.load()) {
+      lightningReady = true;
+      Serial.printf("Raios: log recuperado; pendentes=%lu snapshot=%s\n",
+                    static_cast<unsigned long>(lightningStore.pendingCount()),
+                    lightningStore.haveSnapshot() ? "sim" : "não");
+   } else {
+      Serial.println("Raios: log não recuperado; arquivo preservado e módulo desativado neste boot.");
+   }
+
 #if ECOWITT_QUEUE_FS_TEST
    Serial.println("Modo de teste LittleFS ativo, sem Wi-Fi/MQTT.");
    Serial.println("Envie 't' para iniciar (somente LittleFS vazio); 'r' confirma que vai pressionar RESET.");
@@ -1740,6 +2045,9 @@ void loop() {
 
    // Envia primeiro as amostras antigas, preservando a ordem da fila.
    publishPendingTelemetry();
+   // Eventos de raios pendentes (descobertos após indisponibilidade MQTT):
+   // replay cronológico independente -- nunca entram na fila meteorológica.
+   publishPendingLightning();
 
    static unsigned long lastUpload = 0;
 
@@ -1747,9 +2055,11 @@ void loop() {
       lastUpload = millis();
 
       WeatherData data;
+      LightningData lightningData;
 
-      if (readEcowitt(data)) {
+      if (readEcowitt(data, lightningData)) {
          printWeatherData(data);
+         printLightningData(lightningData);
 
          const telemetry_queue::Values current = weatherValues(data);
          const bool validCollection = data.collectedAt != 0 && telemetry_diff::hasValidCore(current.value, LAST_ALIVE_CORE_MASK);
@@ -1761,6 +2071,13 @@ void loop() {
             // Falha HTTP/JSON ou coleta sem campos centrais: não atualiza o
             // last_alive nem os contadores individuais de sensores.
             Serial.println("Coleta sem dados válidos; last_alive não será atualizado.");
+         }
+
+         // Sensor de raios independente: processado apenas com coleta válida
+         // e timestamp utilizável; publicação/estado próprios, sem tocar na
+         // telemetria meteorológica, em last_alive ou em sensor_faults.
+         if (data.collectedAt != 0) {
+            processLightning(lightningData, data.collectedAt);
          }
       } else {
          Serial.println("Falha na leitura do GW3000.");

@@ -49,6 +49,8 @@ g++ -std=c++11 -Iinclude test/telemetry_record_native.cpp -o telemetry_record_na
 ./telemetry_record_native
 g++ -std=c++11 -Iinclude test/telemetry_diff_native.cpp -o telemetry_diff_native
 ./telemetry_diff_native
+g++ -std=c++11 -Iinclude test/lightning_native.cpp -o lightning_native
+./lightning_native
 ```
 
 `telemetry_diff_native.cpp` covers the pure logic in `include/telemetry_diff.h`:
@@ -56,4 +58,13 @@ numeric parsing (valid zero, unit suffixes, empty/non-numeric/malformed text,
 NaN/Infinity), incremental field comparison (including circular wind direction
 equivalence and NaN transitions) and the per-sensor fault state machine
 (threshold of 5, monitored mask, recovery).
+
+`lightning_native.cpp` covers the pure logic in `include/lightning.h` against
+an in-memory fake storage: first reading (initial photograph), unchanged
+reading, isolated distance/battery/count/last-strike changes, daily count
+reset, several strikes between polls, missing/invalid lightning object,
+reboot with pending events, chronological replay after MQTT recovery, no
+duplicate registration (including after ACK + reboot), torn-tail and corrupt
+log recovery, storage-failure handling, and record encode/decode + CRC. See
+`LIGHTNING.md` at the project root for the storage format.
 
