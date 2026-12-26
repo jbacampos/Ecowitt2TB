@@ -371,8 +371,22 @@ void connectMQTT() {
    if (mqtt.connect(TB_CLIENT_ID, TB_USERNAME, TB_PASSWORD)) {
       Serial.println(" OK");
    } else {
+      // Diagnóstico permanente: distingue falta de heap para o handshake
+      // TLS (maior bloco livre pequeno / erro SSL de memória) de problemas
+      // de rede/broker (estado -2 com heap folgado).
+      char sslError[64] = {};
+      const int sslCode = secureClient.getLastSSLError(sslError, sizeof(sslError));
       Serial.print(" FALHOU, estado = ");
-      Serial.println(mqtt.state());
+      Serial.print(mqtt.state());
+      Serial.print(", heap livre=");
+      Serial.print(ESP.getFreeHeap());
+      Serial.print(", maior bloco=");
+      Serial.print(ESP.getMaxFreeBlockSize());
+      Serial.print(", SSL=");
+      Serial.print(sslCode);
+      Serial.print(" (");
+      Serial.print(sslError);
+      Serial.println(")");
    }
 }
 
@@ -1989,6 +2003,14 @@ void setup() {
    // --------------------------------------------------------
 
    secureClient.setInsecure();
+
+   // O padrão do BearSSL pede um buffer RX de 16 KB contíguos no heap
+   // (setBufferSizes(16384, 512)). Com o módulo de raios consumindo DRAM
+   // permanente, o maior bloco livre pode ficar abaixo disso e o handshake
+   // TLS falha antes do TCP (PubSubClient estado -2). 1024 B via MFLN são
+   // mais que suficientes para MQTT (maior payload atual ~600 B) e reduzem
+   // a exigência de bloco contíguo para ~1 KB + contexto.
+   secureClient.setBufferSizes(1024, 512);
 
    mqtt.setServer(TB_HOST, TB_PORT);
 

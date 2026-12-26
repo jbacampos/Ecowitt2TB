@@ -45,9 +45,18 @@ static const uint8_t RECORD_TYPE_SNAPSHOT = 1;
 static const uint8_t RECORD_TYPE_EVENT = 2;
 
 // Pending-event capacity. Events are rare (one appended record per newly
-// observed strike date); 128 pending records bound the log file to ~6.2 KB
-// and exist only while MQTT is unavailable or unpublished.
-static const size_t MAX_PENDING_EVENTS = 128;
+// observed strike date); 32 pending records bound the log file to ~2.3 KB
+// and exist only while MQTT is unavailable or unpublished. The pending
+// array and the scratch buffer below are permanent DRAM: keep this small
+// enough to leave a large contiguous heap block for the BearSSL handshake
+// (default buffers alone need a ~16 KB contiguous block; see setup()).
+//
+// WARNING (ESP8266): MAX_FILE_BYTES is 2376 B, but even that must never be
+// a stack array -- the continuation stack that runs setup()/loop() is only
+// 4 KB, and larger stack frames silently overflow into adjacent memory
+// (observed in the field: Wi-Fi never connected after load()). The single
+// scratch buffer lives in BSS as an EventStore member (see scratch_).
+static const size_t MAX_PENDING_EVENTS = 32;
 static const size_t MAX_FILE_BYTES = (MAX_PENDING_EVENTS + 1) * RECORD_SIZE;
 
 static const char *const LOG_PATH = "/lightning-events.log";
@@ -555,8 +564,9 @@ public:
         haveSnapshot_ = false;
         snapshot_ = SnapshotRecord();
 
-        uint8_t buffer[MAX_FILE_BYTES];
-        const size_t size = storage_.readAll(buffer, sizeof(buffer));
+        // scratch_ is a member (BSS), never a stack array (see the
+        // MAX_FILE_BYTES warning at the top of this header).
+        const size_t size = storage_.readAll(scratch_, sizeof(scratch_));
         if (size > MAX_FILE_BYTES)
             return false;
 
@@ -567,7 +577,7 @@ public:
             uint8_t type = 0;
             EventRecord event;
             SnapshotRecord snap;
-            if (!decodeRecord(buffer + offset, type, event, snap))
+            if (!decodeRecord(scratch_ + offset, type, event, snap))
                 break;
             if (type == RECORD_TYPE_SNAPSHOT) {
                 snapshot_ = snap;
@@ -689,18 +699,18 @@ public:
 
         SnapshotRecord snap = snapshot_;
         snap.updatedAtMs = nowMs;
-        uint8_t buffer[MAX_FILE_BYTES];
+        // scratch_ (BSS member), not a stack array -- see load().
         size_t size = 0;
         uint8_t bytes[RECORD_SIZE];
         encodeSnapshot(bytes, snap);
-        memcpy(buffer + size, bytes, RECORD_SIZE);
+        memcpy(scratch_ + size, bytes, RECORD_SIZE);
         size += RECORD_SIZE;
         for (size_t i = 1; i < pendingCount_; ++i) {
             encodeEvent(bytes, pending_[i]);
-            memcpy(buffer + size, bytes, RECORD_SIZE);
+            memcpy(scratch_ + size, bytes, RECORD_SIZE);
             size += RECORD_SIZE;
         }
-        if (!storage_.replace(buffer, size))
+        if (!storage_.replace(scratch_, size))
             return false;
         logSize_ = size;
         for (size_t i = 1; i < pendingCount_; ++i)
@@ -726,6 +736,10 @@ private:
     Storage &storage_;
     SnapshotRecord snapshot_;
     EventRecord pending_[MAX_PENDING_EVENTS];
+    // Single whole-log scratch buffer. Used by load() and ackPending(),
+    // which never nest, so sharing is safe. Member (BSS), not stack
+    // (see the MAX_FILE_BYTES warning at the top of this header).
+    uint8_t scratch_[MAX_FILE_BYTES];
     size_t pendingCount_;
     size_t logSize_;
     bool haveSnapshot_;
